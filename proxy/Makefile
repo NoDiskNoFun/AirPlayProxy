@@ -2,10 +2,10 @@
 
 RELEASE_DIR = target/xtensa-esp32-espidf/release
 
-# A Wi-Fi network and an AirPlay receiver may be built into the firmware, to hold until others are
-# chosen on the page of the proxy. local.mk, which git ignores, sets them: see local.mk.example.
+# An AirPlay receiver may be built into the firmware, to hold until another is chosen on the page
+# of the proxy. local.mk, which git ignores, sets it: see local.mk.example.
 -include local.mk
-export PROXY_WIFI_SSID PROXY_WIFI_PASSWORD PROXY_RECEIVER
+export PROXY_RECEIVER
 
 .PHONY: all build flash monitor clean
 

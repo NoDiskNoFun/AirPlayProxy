@@ -1,6 +1,6 @@
-//! What the user chose: the name of the proxy, the Wi-Fi network it joins, the receiver it plays
-//! on and how the sound is shaped. Kept in flash. A network and a receiver may also be built into the firmware, and
-//! hold until the user chooses others.
+//! What the user chose: the name of the proxy, the receiver it plays on and how the sound is
+//! shaped. Kept in flash. A receiver may also be built into the firmware, and holds until the user
+//! chooses another.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -10,23 +10,16 @@ use esp_idf_svc::sys::EspError;
 
 /// Bytes of the longest name the proxy takes.
 pub const LONGEST_NAME: usize = 32;
-/// Bytes of the longest name of a Wi-Fi network, and of the longest password of one.
-pub const LONGEST_NETWORK: usize = 32;
-pub const LONGEST_PASSWORD: usize = 64;
 /// Bytes of the longest name under which a receiver offers its service.
 pub const LONGEST_RECEIVER: usize = 63;
 const LONGEST_VALUE: usize = 64;
 
 const DEFAULT_NAME: &str = "AirPlay Proxy";
-const BUILT_IN_NETWORK: Option<&str> = option_env!("PROXY_WIFI_SSID");
-const BUILT_IN_PASSWORD: Option<&str> = option_env!("PROXY_WIFI_PASSWORD");
 /// Host and port of a receiver, such as `Kitchen.local:7000`.
 const BUILT_IN_RECEIVER: Option<&str> = option_env!("PROXY_RECEIVER");
 
 const NAMESPACE: &str = "proxy";
 const NAME: &str = "name";
-const NETWORK: &str = "network";
-const PASSWORD: &str = "password";
 const RECEIVER: &str = "receiver";
 const TONE: &str = "tone";
 const SYNC: &str = "sync";
@@ -34,17 +27,9 @@ const SYNC: &str = "sync";
 /// The most the delay reported to the source is trimmed by, either way, in milliseconds.
 pub const LARGEST_SYNC: i16 = 300;
 
-/// A Wi-Fi network. One without a password is open.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Network {
-    pub name: String,
-    pub password: String,
-}
-
 struct Store {
     flash: EspNvs<NvsDefault>,
     name: String,
-    network: Option<Network>,
     receiver: Option<String>,
     tone: tone::Settings,
     sync: i16,
@@ -67,13 +52,6 @@ fn read(flash: &EspNvs<NvsDefault>, key: &str) -> Result<Option<String>, EspErro
 pub fn load(partition: EspDefaultNvsPartition) -> Result<(), EspError> {
     let flash = EspNvs::new(partition, NAMESPACE, true)?;
     let name = read(&flash, NAME)?.unwrap_or_else(|| DEFAULT_NAME.to_owned());
-    let network = match read(&flash, NETWORK)? {
-        Some(name) => Some(Network {
-            name,
-            password: read(&flash, PASSWORD)?.unwrap_or_default(),
-        }),
-        None => None,
-    };
     let receiver = read(&flash, RECEIVER)?;
     let tone = read(&flash, TONE)?
         .and_then(|kept| tone::Settings::from_text(&kept))
@@ -85,7 +63,6 @@ pub fn load(partition: EspDefaultNvsPartition) -> Result<(), EspError> {
     let _ = STORE.set(Mutex::new(Store {
         flash,
         name,
-        network,
         receiver,
         tone,
         sync,
@@ -101,17 +78,6 @@ fn with<T>(act: impl FnOnce(&mut Store) -> T) -> T {
 /// The name of the proxy: what a Bluetooth source shows, and what its `.local` name comes from.
 pub fn name() -> String {
     with(|store| store.name.clone())
-}
-
-/// The Wi-Fi network to join: the one the user chose, or else the one built into the firmware.
-pub fn network() -> Option<Network> {
-    with(|store| store.network.clone()).or_else(|| {
-        let name = BUILT_IN_NETWORK.filter(|name| !name.is_empty())?;
-        Some(Network {
-            name: name.to_owned(),
-            password: BUILT_IN_PASSWORD.unwrap_or_default().to_owned(),
-        })
-    })
 }
 
 /// The name under which the chosen receiver offers its AirPlay service, once one was chosen.
@@ -165,15 +131,6 @@ pub fn set_name(name: &str) -> Result<(), EspError> {
     with(|store| {
         store.flash.set_str(NAME, name)?;
         store.name = name.to_owned();
-        Ok(())
-    })
-}
-
-pub fn set_network(network: Network) -> Result<(), EspError> {
-    with(|store| {
-        store.flash.set_str(NETWORK, &network.name)?;
-        store.flash.set_str(PASSWORD, &network.password)?;
-        store.network = Some(network);
         Ok(())
     })
 }

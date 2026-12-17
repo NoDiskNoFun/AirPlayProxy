@@ -1,20 +1,20 @@
 //! A Bluetooth speaker that plays on an AirPlay receiver.
 //!
-//! The audio a source sends over Bluetooth (A2DP) leaves over Wi-Fi for an AirPlay receiver
+//! The audio a source sends over Bluetooth (A2DP) leaves over Ethernet for an AirPlay receiver
 //! (RAOP). The time that takes is fixed, and the proxy reports it to the source when the stream
 //! opens: a source that honors delay reports holds its video back by as much.
 
-mod roaming;
+mod ethernet;
 mod settings;
 mod volume;
 mod web;
 
 use core::ptr;
 use std::error::Error;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::thread;
 use std::time::Duration;
@@ -26,21 +26,12 @@ use esp_idf_svc::bt::{reduce_bt_memory, BtClassic, BtDriver};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
-use esp_idf_svc::ipv4::{Configuration as IpConfiguration, RouterConfiguration};
 use esp_idf_svc::log::EspLogger;
-use esp_idf_svc::netif::{EspNetif, IpEvent, NetifConfiguration, NetifStack};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::{self, esp, EspError};
-use esp_idf_svc::wifi::{
-    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration,
-    EspWifi, WifiDriver, WifiEvent,
-};
 use log::{error, info, warn};
 use raop::{Sender, FRAMES_PER_PACKET, FRAME_BYTES, SAMPLE_RATE};
 
-/// How long the proxy stays on its own access point, with nobody asking for its page, before it
-/// tries again the Wi-Fi network it has: the network may have been away when the proxy started.
-const SETUP_PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// The service that AirPlay receivers offer on the local network.
 const RAOP: &str = "_raop._tcp.local";
 
@@ -64,8 +55,8 @@ const AIRPLAY_DELAY: Duration = Duration::from_millis(472);
 const PLAYBACK_DELAY: Duration =
     Duration::from_millis((STACK_DELAY.as_millis() + BUFFERED.as_millis() + AIRPLAY_DELAY.as_millis()) as u64);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
-/// How long the proxy tries to join its Wi-Fi network at start before it opens its own.
-const JOIN_PATIENCE: Duration = Duration::from_secs(30);
+/// How long the proxy waits before it starts over when the W5500 does not answer.
+const RESTART_DELAY: Duration = Duration::from_secs(10);
 /// How long the local network is asked for the address of the receiver.
 const LOOKUP_PATIENCE: Duration = Duration::from_secs(3);
 /// Packets between two lines of the log on how the relay is doing: about ten seconds.
@@ -104,69 +95,6 @@ impl Stream {
     }
 }
 
-/// How strongly the access point is received, in dBm, or `None` if the Wi-Fi does not tell.
-fn wifi_signal() -> Option<i32> {
-    let mut signal = 0;
-    esp!(unsafe { sys::esp_wifi_sta_get_rssi(&mut signal) })
-        .ok()
-        .map(|()| signal)
-}
-
-/// Joins the network again after a disconnection. The driver mends by itself only the one it
-/// reports as roaming.
-fn rejoin(reason: u16, signal: i8) {
-    if u32::from(reason) == sys::wifi_err_reason_t_WIFI_REASON_ROAMING {
-        return;
-    }
-    warn!("Wi-Fi disconnected (reason {reason}, signal {signal} dBm): joining again");
-    if let Err(error) = esp!(unsafe { sys::esp_wifi_connect() }) {
-        warn!("Wi-Fi did not start to join again: {error}");
-    }
-}
-
-/// Gives the station the IPv6 link-local address that name questions leave from. ESP-IDF removes
-/// it at every disconnection, and creates one only on an interface that is up.
-fn ensure_link_local(station: *mut sys::esp_netif_t) {
-    let mut address = sys::esp_ip6_addr_t::default();
-    if unsafe { sys::esp_netif_get_ip6_linklocal(station, &mut address) } == sys::ESP_OK {
-        return;
-    }
-    if let Err(error) = esp!(unsafe { sys::esp_netif_create_ip6_linklocal(station) }) {
-        warn!("No IPv6 link-local address: {error}");
-    }
-}
-
-/// The Wi-Fi networks around, strongest first, with how strongly each is received in dBm. Looking
-/// for them takes the radio off the access point's channel for about a second, which would break
-/// the sound: it is refused while the source plays.
-fn networks() -> Result<Vec<(String, i8)>, String> {
-    if roaming::source_plays() {
-        return Err("The source plays, and looking for networks would break the sound.".to_owned());
-    }
-    // A plain C structure; zero looks on every channel, for as long as the driver sees fit.
-    let search: sys::wifi_scan_config_t = unsafe { core::mem::zeroed() };
-    esp!(unsafe { sys::esp_wifi_scan_start(&search, true) })
-        .map_err(|error| format!("The Wi-Fi networks could not be looked for: {error}"))?;
-
-    let mut found: Vec<(String, i8)> = Vec::new();
-    // A plain C record that the driver fills in.
-    let mut record: sys::wifi_ap_record_t = unsafe { core::mem::zeroed() };
-    while unsafe { sys::esp_wifi_scan_get_ap_record(&mut record) } == sys::ESP_OK {
-        let length = record.ssid.iter().position(|byte| *byte == 0).unwrap_or(record.ssid.len());
-        let name = String::from_utf8_lossy(&record.ssid[..length]).into_owned();
-        if name.is_empty() {
-            continue;
-        }
-        match found.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, signal)) => *signal = (*signal).max(record.rssi),
-            None => found.push((name, record.rssi)),
-        }
-    }
-    unsafe { sys::esp_wifi_clear_ap_list() };
-    found.sort_by_key(|(_, signal)| core::cmp::Reverse(*signal));
-    Ok(found)
-}
-
 /// The internal memory that is free, and the largest piece of it, in bytes. Thread stacks come
 /// from it.
 fn internal_memory() -> (usize, usize) {
@@ -192,15 +120,6 @@ fn stacks_in_external_ram(external: bool) -> Result<(), EspError> {
         ..Default::default()
     }
     .set()
-}
-
-/// The IPv4 address of the station, while it has one.
-fn station_address() -> Option<Ipv4Addr> {
-    let station = unsafe { sys::esp_netif_get_handle_from_ifkey(c"WIFI_STA_DEF".as_ptr()) };
-    let mut assigned = sys::esp_netif_ip_info_t::default();
-    esp!(unsafe { sys::esp_netif_get_ip_info(station, &mut assigned) }).ok()?;
-    let address = Ipv4Addr::from(assigned.ip.addr.to_ne_bytes());
-    (!address.is_unspecified()).then_some(address)
 }
 
 /// Milliseconds since the firmware started, never zero.
@@ -410,7 +329,7 @@ fn play(
                 "In ten seconds: longest wait for Bluetooth audio {} ms, latest packet {} ms \
                  late, {} frames dropped and {} repeated to follow the source's clock, {} \
                  timing requests of the receiver, the slowest {} ms slower to arrive than the \
-                 quickest, Wi-Fi signal {} dBm, {} ms spent shaping the sound. In the session: {} \
+                 quickest, {} ms spent shaping the sound. In the session: {} \
                  packets sent again, {} lost to full network buffers, {} gaps",
                 stream.longest_wait.swap(0, Ordering::Relaxed),
                 sender.longest_delay().as_millis(),
@@ -418,7 +337,6 @@ fn play(
                 now_repeated.wrapping_sub(repeated),
                 timing_requests,
                 timing_spread.as_millis(),
-                wifi_signal().map_or_else(|| "unknown".to_owned(), |signal| signal.to_string()),
                 core::mem::take(&mut shaped).as_millis(),
                 sender.retransmitted(),
                 sender.dropped(),
@@ -459,7 +377,6 @@ fn relay(stream: &Stream, playing: &Receiver<bool>, interface: u32) {
         if !started {
             continue;
         }
-        roaming::playing(true);
         loop {
             match play(stream, playing, interface, &log) {
                 Ok(true) => {}
@@ -477,102 +394,7 @@ fn relay(stream: &Stream, playing: &Receiver<bool>, interface: u32) {
                 }
             }
         }
-        roaming::playing(false);
     }
-}
-
-/// Wakes who waits for the network whenever the Wi-Fi or its address changes.
-static NETWORK_CHANGED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-
-fn network_changed() {
-    let _waiting = NETWORK_CHANGED.0.lock().unwrap();
-    NETWORK_CHANGED.1.notify_all();
-}
-
-/// Joins `network`, or gives up after `JOIN_PATIENCE`: a network that keeps refusing the proxy,
-/// as one does when the password is wrong, must not keep it trying for ever.
-fn join(wifi: &mut BlockingWifi<EspWifi<'static>>, network: &settings::Network) -> Result<(), EspError> {
-    let too_long = || EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>();
-    wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: network.name.as_str().try_into().map_err(|_| too_long())?,
-        password: network.password.as_str().try_into().map_err(|_| too_long())?,
-        auth_method: if network.password.is_empty() {
-            AuthMethod::None
-        } else {
-            AuthMethod::WPA2Personal
-        },
-        ..Default::default()
-    }))?;
-    wifi.start()?;
-    wifi.wifi_mut().connect()?;
-
-    let give_up = Instant::now() + JOIN_PATIENCE;
-    let mut waiting = NETWORK_CHANGED.0.lock().unwrap();
-    while !wifi.is_up()? {
-        let left = give_up.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>());
-        }
-        waiting = NETWORK_CHANGED.1.wait_timeout(waiting, left).unwrap().0;
-    }
-    Ok(())
-}
-
-/// The name of the access point the proxy opens to be set up: its own, and the end of its
-/// address, which tells two proxies apart.
-fn setup_network(name: &str, address: [u8; 6]) -> String {
-    let mut network = name.to_owned();
-    while network.len() > settings::LONGEST_NETWORK - 5 {
-        network.pop();
-    }
-    format!("{network} {:02X}{:02X}", address[4], address[5])
-}
-
-/// Opens an access point on which the page of the proxy sets its Wi-Fi network, and serves it
-/// until the page restarts the proxy. With a network that was not joined, the proxy also
-/// restarts once nobody has asked for the page for a while, to try that network again.
-fn set_up(mut wifi: BlockingWifi<EspWifi<'static>>) -> Result<(), EspError> {
-    let name = setup_network(&settings::name(), wifi.wifi().sta_netif().get_mac()?);
-    wifi.set_configuration(&Configuration::Mixed(
-        ClientConfiguration::default(),
-        AccessPointConfiguration {
-            ssid: name.as_str().try_into().expect("The name fits a network"),
-            auth_method: AuthMethod::None,
-            ..Default::default()
-        },
-    ))?;
-    wifi.start()?;
-
-    let address = wifi.wifi().ap_netif().get_ip_info()?.ip;
-    info!("Join the Wi-Fi network {name} to give the proxy one: its page is at http://{address}");
-
-    thread::Builder::new()
-        .name("captive-dns".into())
-        .stack_size(6144)
-        .spawn(move || {
-            let Err(error) = captive_dns::serve(address);
-            error!("The access point no longer answers names: {error}");
-        })
-        .expect("Failed to start the name thread");
-    if settings::network().is_some() {
-        thread::Builder::new()
-            .name("setup-patience".into())
-            .stack_size(4096)
-            .spawn(|| loop {
-                let idle = uptime_ms().wrapping_sub(web::ASKED.load(Ordering::Relaxed));
-                let left = SETUP_PATIENCE.saturating_sub(Duration::from_millis(idle.into()));
-                if left.is_zero() {
-                    info!("Nobody set a Wi-Fi network: restarting to try the one the proxy has");
-                    unsafe { sys::esp_restart() };
-                }
-                thread::sleep(left);
-            })
-            .expect("Failed to start the patience thread");
-    }
-
-    let Err(error) = web::serve_setup(address);
-    error!("The settings page stopped: {error}");
-    Err(EspError::from_infallible::<{ sys::ESP_FAIL }>())
 }
 
 fn main() -> Result<(), EspError> {
@@ -583,66 +405,41 @@ fn main() -> Result<(), EspError> {
     let events = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
     settings::load(nvs.clone())?;
-    let (wifi_modem, mut bluetooth_modem) = peripherals.modem.split();
+    // Bluetooth has the radio to itself: the Wi-Fi is never started.
+    let (_, mut bluetooth_modem) = peripherals.modem.split();
+    let pins = peripherals.pins;
 
-    // The access point of the proxy names itself as the DNS server, which answers every name
-    // with the proxy's address: a phone that joins it opens the page of the proxy.
-    let router = RouterConfiguration::default();
-    let access_point = EspNetif::new_with_conf(&NetifConfiguration {
-        ip_configuration: Some(IpConfiguration::Router(RouterConfiguration {
-            dns: Some(router.subnet.gateway),
-            secondary_dns: None,
-            ..router
-        })),
-        ..NetifConfiguration::wifi_default_router()
-    })?;
-    let mut wifi = BlockingWifi::wrap(
-        EspWifi::wrap_all(
-            WifiDriver::new(wifi_modem, events.clone(), Some(nvs.clone()))?,
-            EspNetif::new(NetifStack::Sta)?,
-            access_point,
-        )?,
-        events.clone(),
-    )?;
-    // The audio leaves at 1.4 Mbit/s over a radio it shares with Bluetooth: the slowest Wi-Fi
-    // rates, those of 802.11b, cannot carry it.
-    esp!(unsafe { sys::esp_wifi_config_11b_rate(sys::wifi_interface_t_WIFI_IF_STA, true) })?;
-
-    let Some(network) = settings::network() else {
-        info!("No Wi-Fi network was chosen");
-        return set_up(wifi);
+    // Where the W5500 is wired. SCLK, MISO, MOSI and CS are the pins of this SPI bus that do not
+    // pass through the GPIO matrix; INT and RST may be any free pin. GPIO 16 and 17 are not free:
+    // the external RAM of the WROVER module uses them.
+    let wiring = ethernet::Wiring {
+        sclk: pins.gpio18,
+        miso: pins.gpio19,
+        mosi: pins.gpio23,
+        cs: pins.gpio5,
+        int: pins.gpio26,
+        rst: pins.gpio27,
     };
-    let wifi_events = events.subscribe::<WifiEvent, _>(|event| {
-        roaming::handle(&event);
-        network_changed();
-        if let WifiEvent::StaDisconnected(disconnected) = event {
-            rejoin(disconnected.reason(), disconnected.rssi());
+    let network = match ethernet::Ethernet::start(peripherals.spi3, wiring, events) {
+        Ok(network) => network,
+        Err(error) => {
+            error!("The W5500 did not start: {error}. Check its wiring and its 3.3 V supply");
+            thread::sleep(RESTART_DELAY);
+            unsafe { sys::esp_restart() };
         }
-    })?;
-    let _ip_events = events.subscribe::<IpEvent, _>(|event| {
-        if let IpEvent::DhcpIpAssigned(assignment) = event {
-            ensure_link_local(assignment.netif_handle());
-        }
-        network_changed();
-    })?;
-    if let Err(error) = join(&mut wifi, &network) {
-        warn!("The Wi-Fi network {} was not joined: {error}", network.name);
-        drop(wifi_events);
-        wifi.stop()?;
-        return set_up(wifi);
-    }
-    info!("Joined the Wi-Fi network {}", network.name);
-    let _wifi_events = wifi_events;
-    let interface = wifi.wifi().sta_netif().get_index();
+    };
+    info!("Waiting for an address on the wired network");
+    let address = network.wait_for_address()?;
+    let interface = network.index();
 
     let host = format!("{}.local", mdns::host_name(&settings::name()));
-    info!("The settings are at http://{host}");
+    info!("The settings are at http://{host} and http://{address}");
     stacks_in_external_ram(true)?;
     thread::Builder::new()
         .name("names".into())
         .stack_size(4096)
         .spawn(move || {
-            let Err(error) = mdns::answer_for(&host, station_address);
+            let Err(error) = mdns::answer_for(&host, ethernet::address);
             error!("The proxy no longer answers to its name: {error}");
         })
         .expect("Failed to start the name thread");

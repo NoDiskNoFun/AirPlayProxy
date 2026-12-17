@@ -14,7 +14,7 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 # ESP32-WROVER-E: a chip of revision 3, which needs no workaround for external RAM
 CONFIG_ESP32_REV_MIN_3=y
 
-# External RAM takes the allocations above 16 KB, the Wi-Fi and network buffers and the Bluetooth
+# External RAM takes the allocations above 16 KB, the network buffers and the Bluetooth
 # host. Smaller allocations stay in internal RAM, where the atomics of Rust work.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
@@ -22,7 +22,7 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y
 
-# Internal RAM is short once Wi-Fi and Bluetooth run: the threads that only talk to the network
+# Internal RAM is short once the network and Bluetooth run: the threads that only talk to the network
 # have their stacks in external RAM. Such a thread must not write to flash, which a stack in
 # external RAM does not survive.
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
@@ -39,3 +39,12 @@ CONFIG_BTDM_CTRL_MODE_BTDM=n
 # esp-idf-svc formats every Bluetooth event for the log on the Bluetooth callback task. This is
 # the stack size its Bluetooth Classic example runs with.
 CONFIG_BT_BTC_TASK_STACK_SIZE=15000
+
+# Ethernet through a W5500 on SPI. The Ethernet controller of the ESP32 itself is not used: its
+# clock would need a pin that the external RAM takes on the WROVER module.
+CONFIG_ETH_USE_SPI_ETHERNET=y
+CONFIG_ETH_SPI_ETHERNET_W5500=y
+CONFIG_ETH_USE_ESP32_EMAC=n
+
+# The Wi-Fi never runs: Bluetooth has the radio to itself and needs no arbiter
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n

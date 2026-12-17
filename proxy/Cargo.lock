@@ -133,10 +133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "captive-dns"
-version = "0.1.0"
-
-[[package]]
 name = "cargo-platform"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1057,7 +1053,6 @@ dependencies = [
 name = "proxy"
 version = "0.1.0"
 dependencies = [
- "captive-dns",
  "delay-line",
  "embuild",
  "esp-idf-svc",

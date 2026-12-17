@@ -21,7 +21,6 @@ panic = "abort"
 opt-level = 3
 
 [dependencies]
-captive-dns = { path = "../crates/captive-dns" }
 delay-line = { path = "../crates/delay-line" }
 esp-idf-svc = "=0.52.1"
 httpd = { path = "../crates/httpd" }

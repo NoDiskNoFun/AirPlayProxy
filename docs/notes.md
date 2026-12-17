@@ -2,23 +2,20 @@
 
 What the firmware does and why, with the measurements each choice rests on. The dates are those of the measurements. For what the proxy is and how to build it, see the [README](../README.md).
 
+The measurements here were made with the proxy on Wi-Fi, before it moved to Ethernet. None was repeated on Ethernet yet.
+
 ## Settings
 
 The proxy serves a page at `http://<name>.local`, where the name is the proxy's own in lower case with hyphens: `http://airplay-proxy.local` until it is changed. The log gives the address at start, and the page shows the IP address, for a computer that does not find `.local` names. Windows 10 and 11 are documented to find them; not tried.
 
 - **Sound**: an equalizer of ten bands, each lowered by up to 24 dB from the top, and a loudness correction. They take effect as they are moved, while the source plays, and are kept. See Sound below.
 - **Lip sync**: moves the sound against the picture by up to 300 ms either way, by reporting a longer or a shorter delay to the source. A source reads the delay when the stream opens, so saving another restarts the proxy. The 547 ms of the AirPlay leg were measured from a computer, not from this board, and this trims what the board adds or takes.
-- **Wi-Fi network**: the name of the network and its password. A saved password shows as dots that stand for it without telling it. The page tells the proxy whether the field was touched: until it is, the page does not send the field at all, the proxy keeps the password it has, and a browser has no password to offer to keep. Scan lists the networks around, strongest first, and picking one fills in its name. Looking for networks takes the radio off the access point's channel for about a second, so it is refused while the source plays. Saving another network restarts the proxy.
 - **Name**: what a Bluetooth source shows and what the `.local` name comes from, 32 bytes at most. Saving a new one restarts the proxy. A source that was paired may show the old name until it is paired again.
 - **Plays on**: the AirPlay receivers that answer on the network (`_raop._tcp`, asked through `crates/mdns`), which the page asks for once it shows. Until one is chosen, the receiver built into the firmware shows as chosen. The one chosen is kept by the name of its service and looked up each time the source plays, so it may change address. Choosing another while the source plays moves the sound to it at once.
 
 ### Without a network
 
-While no network was chosen, or the one it has is not joined within 30 seconds of the start, the proxy opens an access point without a password, named after itself and the end of its address: `AirPlay Proxy A1B2`. A phone that joins it opens the page by itself, as it does for the sign-in page of a public network: the access point answers every name with its own address (`crates/captive-dns`) and sends every request to the page. There the page looks for the networks around as it opens, and saving restarts the proxy. Bluetooth stays off meanwhile: the one radio does not carry an access point and the audio together.
-
-On 20 November 2026 the proxy held a password its network refused: every access point let it in and dropped it three seconds later (reason 15, the keys were not agreed), and the wait for the network, whose time started over at every such event, never ended, so the access point never opened. The wait now has one deadline. The wrong password came from the page, after a few saves: it then stood for the saved password with a value made anew at every start and took any other value for a new password.
-
-With a network that was not joined, the proxy restarts after five minutes in which nobody asked for the page, and tries that network again: it may have been away when the proxy started.
+The proxy waits for an address for as long as it takes, and becomes discoverable over Bluetooth once it has one. Every 30 seconds the log tells whether it waits for the cable or for an address. When no W5500 answers on the SPI bus, the log says so and the proxy restarts after ten seconds.
 
 ### The `.local` name
 
@@ -28,7 +25,7 @@ The settings are kept in flash (NVS, namespace `proxy`). The page and the answer
 
 ## What happens
 
-1. The proxy joins the Wi-Fi network, then becomes discoverable over Bluetooth.
+1. The proxy gets an address on the wired network, then becomes discoverable over Bluetooth.
 2. When a source connects, the log tells whether it enabled delay reports.
 3. When the source plays, the proxy finds the receiver, opens an AirPlay session with it and relays the audio. The session closes when the source stops.
 4. When the source sets the volume, the proxy sets it on the receiver.
@@ -39,7 +36,6 @@ The log reports each session that fails, audio discarded because it arrived fast
 - how late the latest packet left for the receiver;
 - the frames dropped and repeated to follow the clock of the source;
 - the timing requests of the receiver, and how much longer the slowest took to arrive than the quickest;
-- how strongly the access point is received;
 - the time spent shaping the sound;
 - the packets the receiver asked for again, those that found the network buffers full, and the gaps, since the session opened.
 
@@ -51,24 +47,15 @@ A receiver given by a `.local` name is asked for on the local network each time 
 
 Both ways are needed. On 18 November 2026 the HomePod mini answered the question over IPv6 and not over IPv4, and the lookup of ESP-IDF, which asks over IPv4 only, failed at every attempt. From a computer on the same network `crates/mdns` then got the address in 140 to 240 ms. On the board, the session opened 2.8 s after the source started to play, lookup included: as long as with the lookup of ESP-IDF when that worked.
 
-## The Wi-Fi link
+## The Ethernet link
 
-The audio is not compressed: 1.4 Mbit/s, 125 packets a second, over a radio that Bluetooth shares. The proxy does not use the 802.11b rates, from 1 to 11 Mbit/s: the slowest of them cannot carry that.
+The audio is not compressed: 1.4 Mbit/s, 125 packets a second. On Wi-Fi it shared one radio with Bluetooth, and a weak access point broke the sound. Over a W5500 it leaves by cable, the Wi-Fi never starts, and the radio belongs to Bluetooth.
 
-On the evening of 19 November 2026 the access point was received at -68 dBm; that morning, when no packet was lost, at -50 dBm. With a firmware that still used the 802.11b rates, stretches of 20 to 40 seconds in which six packets in ten found the network buffers full alternated with stretches in which none did, and nothing played well. In the bad stretches 46 to 50 packets a second left, about what 1 Mbit/s carries in the share of the radio that Bluetooth leaves. That the Wi-Fi had fallen back to that rate is a guess, not a measurement. Not yet tried without those rates.
+The W5500 has an SPI bus of its own at 20 MHz, which carries the audio more than ten times over. `proxy/src/ethernet.rs` drives it through ESP-IDF, which uses it as a bare network interface: the TCP/IP stack in the W5500 is not used, because it does not speak IPv6, over which a HomePod may be the only way to be found.
 
-### Roaming
+The delays below were not changed. The 200 ms held for Bluetooth cover waits that came in part from sharing the radio, and the 250 ms asked of the receiver cover packets lost on Wi-Fi: both may turn out longer than needed.
 
-The Wi-Fi driver joins the strongest access point of the network and keeps the one it got. On that evening the strongest one, on channel 11, refused the proxy at start, and the proxy stayed on the one at -68 dBm.
-
-`proxy/src/roaming.rs` moves the proxy while its signal is weak:
-
-- at every connection it asks the driver to report a signal below -60 dBm, which the driver does once;
-- it then scans for its network, about a second in all, and when another access point is at least 10 dB stronger it disconnects: the reconnection joins the strongest;
-- while the signal stays weak it scans again after 1, 2, 4 and 8 minutes and then every 10 minutes; a signal of -55 dBm or more ends the search;
-- a scan takes the radio off the access point's channel and would break the sound, so none runs while the source plays. A weak signal reported meanwhile is looked into once the source stops.
-
-A network that goes away is joined again when it comes back. Not yet tried on the board.
+A cable that is pulled out should end the AirPlay session with an error, after which the proxy tries again every two seconds while the source plays. Not yet tried on the board.
 
 ## Volume
 
@@ -144,6 +131,6 @@ On 20 November 2026, with the processor at 160 MHz, the ten bands took 3.5 s of 
 
 ## Memory
 
-Internal memory is short once Wi-Fi and Bluetooth run; the board has 4 MB of external RAM mapped. External RAM takes the allocations above 16 KB, the Wi-Fi and network buffers, the Bluetooth host, and the stacks of the threads that only talk to the network: the two that an AirPlay session starts and the one that answers for the `.local` name. A thread that writes to flash keeps its stack in internal memory, because external RAM is out of reach while flash is written: the page, which saves the settings, is served on the main thread.
+Internal memory is short once the network and Bluetooth run; the board has 4 MB of external RAM mapped. External RAM takes the allocations above 16 KB, the network buffers, the Bluetooth host, and the stacks of the threads that only talk to the network: the two that an AirPlay session starts and the one that answers for the `.local` name. A thread that writes to flash keeps its stack in internal memory, because external RAM is out of reach while flash is written: the page, which saves the settings, is served on the main thread.
 
 On 20 November 2026, with the page and the name each on a thread of its own with a stack in internal memory (16 KB and 6 KB), the two threads of a session could not be created, and every session failed with `Not enough space`. The log tells the free internal memory, and its largest piece, when a session opens and when one fails. The arrangement above was not tried on the board yet.
